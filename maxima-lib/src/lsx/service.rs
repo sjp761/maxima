@@ -5,8 +5,9 @@ use log::{info, warn};
 use crate::lsx::connection::LSXConnectionError;
 use crate::{core::LockedMaxima, lsx::connection::Connection};
 use thiserror::Error;
+use tokio::io::AsyncWriteExt;
+use tokio::net::tcp::OwnedWriteHalf;
 use tokio::sync::mpsc::Receiver;
-use tokio::sync::mpsc::Sender;
 
 #[derive(Error, Debug)]
 pub enum LSXServerError {
@@ -14,6 +15,8 @@ pub enum LSXServerError {
     Conn(#[from] LSXConnectionError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Join(#[from] tokio::task::JoinError),
 }
 
 pub async fn start_server(port: u16, maxima: LockedMaxima) -> Result<(), LSXServerError> {
@@ -30,8 +33,8 @@ pub async fn start_server(port: u16, maxima: LockedMaxima) -> Result<(), LSXServ
 
         info!("New LSX connection: {:?}", addr);
         let (tx, rx) = tokio::sync::mpsc::channel(100);
-        let mut conn = match Connection::new(maxima.clone(), socket, tx).await {
-            Ok(c) => c,
+        let (mut conn, writer) = match Connection::new(maxima.clone(), socket, tx).await {
+            Ok(connection) => connection,
             Err(err) => {
                 warn!("Failed to establish LSX connection: {}", err);
                 continue;
@@ -46,7 +49,7 @@ pub async fn start_server(port: u16, maxima: LockedMaxima) -> Result<(), LSXServ
         drop(maxima);
 
         tokio::spawn(async move {
-            if let Err(err) = handle_client(conn, rx).await {
+            if let Err(err) = handle_client(conn, rx, writer).await {
                 warn!("LSX connection error: {}", err);
             }
         });
@@ -56,24 +59,26 @@ pub async fn start_server(port: u16, maxima: LockedMaxima) -> Result<(), LSXServ
 pub async fn handle_client(
     mut conn: Connection,
     mut rx: Receiver<String>,
+    mut writer: OwnedWriteHalf,
 ) -> Result<(), LSXServerError> {
-    loop {
-        tokio::select! {
-            res = conn.listen() => {
-                match res {
-                    Ok(_) => continue,
-                    Err(err) => {
-                        warn!("LSX connection error: {}", err);
-                        return Err(LSXServerError::Conn(err));
-                    }
-                }
-            },
-            Some(msg) = rx.recv() => {
-                if let Err(err) = conn.write_message(msg).await {
-                    warn!("LSX connection error: {}", err);
-                    return Err(LSXServerError::Conn(err));
-                }
-            },
+    let writer_task = tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            writer.write_all(msg.as_bytes()).await?;
         }
+        Ok::<(), std::io::Error>(())
+    });
+
+    let result = loop {
+        match conn.listen().await {
+            Ok(_) => continue,
+            Err(err) => break Err(LSXServerError::Conn(err)),
+        }
+    };
+
+    drop(conn);
+    match writer_task.await {
+        Ok(Ok(())) => result,
+        Ok(Err(err)) => Err(LSXServerError::Io(err)),
+        Err(err) => Err(LSXServerError::Join(err)),
     }
 }

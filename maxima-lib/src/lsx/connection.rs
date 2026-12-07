@@ -6,7 +6,10 @@ use regex::Regex;
 use std::{io::ErrorKind, path::PathBuf, sync::Arc};
 use sysinfo::{Pid, System};
 use thiserror::Error;
-use tokio::net::TcpStream;
+use tokio::net::{
+    tcp::{OwnedReadHalf, OwnedWriteHalf},
+    TcpStream,
+};
 use tokio::sync::mpsc::Sender;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -68,6 +71,8 @@ pub enum LSXConnectionError {
     Closed,
     #[error("there is no active game context, LSX connection cannot be established")]
     GameContext,
+    #[error("LSX response writer closed")]
+    WriterClosed,
     #[error("internal error in LSX connection: {0}")]
     Internal(ErrorKind),
 }
@@ -190,7 +195,7 @@ pub async fn get_wine_pid(
 
 pub struct Connection {
     maxima: LockedMaxima,
-    stream: TcpStream,
+    stream: OwnedReadHalf,
     state: LockedConnectionState,
     pub tx: Sender<String>,
 }
@@ -200,7 +205,7 @@ impl Connection {
         maxima_arc: LockedMaxima,
         mut stream: TcpStream,
         tx: Sender<String>,
-    ) -> Result<Self, LSXConnectionError> {
+    ) -> Result<(Self, OwnedWriteHalf), LSXConnectionError> {
         let maxima: MutexGuard<'_, Maxima> = maxima_arc.lock().await;
         let context: &ActiveGameContext = match maxima.playing() {
             Some(context) => context,
@@ -254,12 +259,16 @@ impl Connection {
             pid: pid.unwrap_or(0),
         }));
 
-        Ok(Self {
-            maxima: maxima_arc.clone(),
-            stream,
-            state,
-            tx,
-        })
+        let (reader, writer) = stream.into_split();
+        Ok((
+            Self {
+                maxima: maxima_arc.clone(),
+                stream: reader,
+                state,
+                tx,
+            },
+            writer,
+        ))
     }
 
     // Initialization
@@ -324,13 +333,10 @@ impl Connection {
         };
 
         str += "\0";
-        let _ = self.tx.send(str).await;
-        Ok(())
-    }
-
-    pub async fn write_message(&mut self, message: String) -> Result<(), LSXConnectionError> {
-        self.stream.write_all(message.as_bytes()).await?;
-        Ok(())
+        self.tx
+            .send(str)
+            .await
+            .map_err(|_| LSXConnectionError::WriterClosed)
     }
     // Message Processing
 
