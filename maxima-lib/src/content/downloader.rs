@@ -2,6 +2,7 @@ use std::{
     io,
     path::Path,
     pin::Pin,
+    sync::Arc,
     task::{self, Poll},
 };
 
@@ -15,6 +16,7 @@ use strum_macros::Display;
 use tokio::{
     fs::{OpenOptions, create_dir_all},
     io::{AsyncSeekExt, AsyncWrite, AsyncWriteExt, BufReader},
+    sync::Semaphore,
 };
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
@@ -49,6 +51,7 @@ impl ZipDownloader {
         entry: &ZipFileEntry,
         output_dir: &Path,
         progress_callback: ProgressCallback,
+        crc_sempahore: Arc<Semaphore>,
     ) -> Result<u64> {
         let file_path = output_dir.join(entry.name());
 
@@ -75,10 +78,12 @@ impl ZipDownloader {
 
         if file_path.exists()
             && *entry.uncompressed_size() as u64 == tokio::fs::metadata(&file_path).await?.len()
-            && crc32fast::hash(&tokio::fs::read(&file_path).await?) == *entry.crc32()
         {
-            progress_callback(*entry.compressed_size() as usize);
-            return Ok(*entry.compressed_size() as u64);
+            let _crc_permit = crc_sempahore.acquire().await?;
+            if crc32fast::hash(&tokio::fs::read(&file_path).await?) == *entry.crc32() {
+                progress_callback(*entry.compressed_size() as usize);
+                return Ok(*entry.compressed_size() as u64);
+            }
         }
 
         let mut file = OpenOptions::new()

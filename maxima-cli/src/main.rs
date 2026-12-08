@@ -499,8 +499,9 @@ async fn download_specific_file(
     });
     let ele = entry.unwrap();
     let output_dir = std::env::current_dir()?.join("downloads");
+    let crc_sempahore = Arc::new(tokio::sync::Semaphore::new(2));
     downloader
-        .download_single_file(ele, &output_dir, on_progress)
+        .download_single_file(ele, &output_dir, on_progress, crc_sempahore)
         .await?;
 
     info!("Downloaded file {} from game build {}", file, build);

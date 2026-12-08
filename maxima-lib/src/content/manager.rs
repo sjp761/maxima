@@ -14,7 +14,10 @@ use log::{debug, error, info};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::{fs, sync::Notify};
+use tokio::{
+    fs,
+    sync::{Notify, Semaphore},
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -250,11 +253,14 @@ impl GameDownloader {
     ) -> Result<(), DownloaderError> {
         let mut handles = Vec::with_capacity(entries.len());
 
+        let crc_semaphore = Arc::new(Semaphore::new(2)); // Limit concurrent CRC checks to avoid CPU overload
+
         for ele in entries {
             let downloader = downloader_arc.clone();
             let output_dir = output_dir.clone();
             let cancel_token = cancel_token.clone();
             let completed_bytes = completed_bytes.clone();
+            let crc_semaphore = crc_semaphore.clone();
 
             handles.push(async move {
                 if ele.name().contains("Cleanup") {
@@ -266,7 +272,7 @@ impl GameDownloader {
                 });
 
                 tokio::select! {
-                    result = downloader.download_single_file(&ele, &output_dir, on_progress) => {
+                    result = downloader.download_single_file(&ele, &output_dir, on_progress, crc_semaphore.clone()) => {
                         if let Err(err) = result {
                             error!("File download failed for {}: {}", ele.name(), err);
                         }
